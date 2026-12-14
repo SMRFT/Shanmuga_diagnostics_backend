@@ -19,6 +19,90 @@ from pyauth.auth import HasRoleAndDataPermission
 import re
 import requests
 from ...models import Hmsbarcode, Hmssamplestatus, CommunicationLog
+from pymongo import UpdateOne
+
+
+def _sync_investbilling_updates(client, billnumber, billing_updates):
+    """Mirror sample status changes into HMS.hospital_investbilling and deduct cancelled item prices."""
+    if not billnumber or not billing_updates:
+        return 0
+
+    billing_collection = client.HMS.hospital_investbilling
+    BILLING_STATUS_MAP = {"Outsource": "Outsourced"}
+
+    ops = []
+    cancelled_tids = set()
+    for test_id, status in billing_updates:
+        try:
+            tid = int(test_id)
+        except (TypeError, ValueError):
+            tid = test_id
+
+        billing_status = BILLING_STATUS_MAP.get(status, status)
+        tid_candidates = list({tid, str(tid)})
+
+        ops.append(UpdateOne(
+            {"investBillNo": billnumber, "item.test_id": {"$in": tid_candidates}},
+            {"$set": {"item.$[elem].status": billing_status}},
+            array_filters=[{"elem.test_id": {"$in": tid_candidates}}]
+        ))
+
+        if billing_status == "Cancelled":
+            cancelled_tids.add(str(tid))
+
+    if cancelled_tids:
+        bill_doc = billing_collection.find_one({"investBillNo": billnumber})
+        if bill_doc:
+            cancelled_amount = 0.0
+            for item in bill_doc.get("item", []):
+                item_tid = item.get("test_id")
+                if (
+                    item_tid is not None
+                    and str(item_tid) in cancelled_tids
+                    and item.get("status") != "Cancelled"
+                ):
+                    try:
+                        item_price = float(item.get("price") or 0)
+                    except (TypeError, ValueError):
+                        item_price = 0.0
+                    try:
+                        item_qty = float(item.get("quantity") if item.get("quantity") is not None else 1)
+                    except (TypeError, ValueError):
+                        item_qty = 1.0
+                    cancelled_amount += item_price * item_qty
+
+            if cancelled_amount > 0:
+                try:
+                    current_total = float(bill_doc.get("total") or 0)
+                except (TypeError, ValueError):
+                    current_total = 0.0
+                try:
+                    current_final_price = float(bill_doc.get("finalPrice") or 0)
+                except (TypeError, ValueError):
+                    current_final_price = 0.0
+
+                new_total_val = max(0.0, current_total - cancelled_amount)
+                new_final_price_val = max(0.0, current_final_price - cancelled_amount)
+
+                new_total = int(new_total_val) if new_total_val.is_integer() else round(new_total_val, 2)
+                new_final_price = f"{new_final_price_val:.2f}"
+
+                ops.append(UpdateOne(
+                    {"investBillNo": billnumber},
+                    {
+                        "$set": {
+                            "total": new_total,
+                            "finalPrice": new_final_price,
+                            "lastmodified_date": timezone.now(),
+                        }
+                    }
+                ))
+
+    if not ops:
+        return 0
+
+    result = billing_collection.bulk_write(ops, ordered=True)
+    return result.modified_count
 @api_view(['GET'])
 @permission_classes([HasRoleAndDataPermission])
 def hms_get_samplepatients_by_date(request):
@@ -241,11 +325,21 @@ def hms_sample_status(request):
                 }, status=409)
             # Process and validate testdetails
             processed_testdetails = []
+            cancelled_updates = []
             for test in testdetails:
                 # Handle datetime formatting if needed
                 samplecollected_time = test.get('samplecollected_time')
                 received_time = test.get('received_time')
                 rejected_time = test.get('rejected_time')
+                cancelled_time = test.get('cancelled_time')
+                samplestatus_val = test.get('samplestatus', 'Pending')
+                remarks_val = test.get('remarks')
+
+                if samplestatus_val == 'Cancelled' and (not remarks_val or not str(remarks_val).strip()):
+                    return JsonResponse({
+                        'error': 'Remarks are required for Cancelled status'
+                    }, status=400)
+
                 # Parse datetime strings to ensure proper format
                 def parse_datetime(dt_string):
                     if dt_string and isinstance(dt_string, str):
@@ -259,16 +353,21 @@ def hms_sample_status(request):
                     return dt_string
                 processed_test = {
                     'test_id': test.get('test_id'),
-                    'samplestatus': test.get('samplestatus', 'Pending'),
+                    'samplestatus': samplestatus_val,
                     'samplecollected_time': parse_datetime(samplecollected_time),
                     'received_time': parse_datetime(received_time),
                     'rejected_time': parse_datetime(rejected_time),
+                    'cancelled_time': parse_datetime(cancelled_time),
                     'collectd_by': test.get('collectd_by'),
                     'received_by': test.get('received_by'),
                     'rejected_by': test.get('rejected_by'),
-                    'remarks': test.get('remarks'),
+                    'cancelled_by': test.get('cancelled_by'),
+                    'remarks': str(remarks_val).strip() if samplestatus_val == 'Cancelled' else remarks_val,
                 }
                 processed_testdetails.append(processed_test)
+                if samplestatus_val == 'Cancelled' and test.get('test_id') is not None:
+                    cancelled_updates.append((test.get('test_id'), 'Cancelled'))
+
             # Save the new entry
             sample_status = Hmssamplestatus(
                 date=date,
@@ -277,6 +376,18 @@ def hms_sample_status(request):
                 testdetails=processed_testdetails
             )
             sample_status.save()
+
+            billing_items_updated = 0
+            if cancelled_updates:
+                billnumber = data.get('billnumber') or Hmsbarcode.objects.filter(
+                    barcode=barcode
+                ).values_list('billnumber', flat=True).first()
+                if billnumber:
+                    mongo_client = MongoClient(os.getenv('GLOBAL_DB_HOST'))
+                    billing_items_updated = _sync_investbilling_updates(
+                        mongo_client, billnumber, cancelled_updates
+                    )
+
             try:
                 trigger_tat_whatsapp_notification(barcode, processed_testdetails)
             except Exception as wa_err:
@@ -284,6 +395,7 @@ def hms_sample_status(request):
 
             return JsonResponse({
                 'message': 'Data saved successfully',
+                'billing_items_updated': billing_items_updated,
                 'saved_data': {
                     'barcode': barcode,
                     'testdetails_count': len(processed_testdetails),
@@ -342,10 +454,11 @@ def hms_patch_sample_status(request, barcode):
                 return JsonResponse({'error': 'testdetails is not in the correct format'}, status=400)
             
             # ✅ Build lookup map of only the test_ids sent in the request
-            updates_map = {u.get('test_id'): u for u in updates if u.get('test_id') is not None}
+            updates_map = {str(u.get('test_id')): u for u in updates if u.get('test_id') is not None}
             
             updated_count = 0
             test_ids_updated = []
+            cancelled_updates = []
             
             for existing_test in testdetails:
                 if not isinstance(existing_test, dict):
@@ -354,10 +467,10 @@ def hms_patch_sample_status(request, barcode):
                 test_id = existing_test.get('test_id')
                 
                 # ✅ Skip tests NOT in the request — leave them completely untouched
-                if test_id not in updates_map:
+                if test_id is None or str(test_id) not in updates_map:
                     continue
                 
-                matching_update = updates_map[test_id]
+                matching_update = updates_map[str(test_id)]
                 new_status = matching_update.get('samplestatus')
                 current_status = existing_test.get('samplestatus')
                 
@@ -378,6 +491,18 @@ def hms_patch_sample_status(request, barcode):
                         existing_test['collectd_by'] = None
                         updated_count += 1
                         test_ids_updated.append(test_id)
+
+                    elif new_status == 'Cancelled':
+                        remarks_val = matching_update.get('remarks')
+                        if not remarks_val or not str(remarks_val).strip():
+                            return JsonResponse({'error': 'Remarks are required for Cancelled status'}, status=400)
+                        existing_test['samplestatus'] = new_status
+                        existing_test['cancelled_time'] = matching_update.get('cancelled_time') or formatted_time
+                        existing_test['cancelled_by'] = matching_update.get('cancelled_by') or employee_id
+                        existing_test['remarks'] = str(remarks_val).strip()
+                        updated_count += 1
+                        test_ids_updated.append(test_id)
+                        cancelled_updates.append((test_id, 'Cancelled'))
             
             if updated_count == 0:
                 return JsonResponse({'error': 'No matching test_id found or no changes were made'}, status=400)
@@ -395,6 +520,16 @@ def hms_patch_sample_status(request, barcode):
             )
             
             if result.modified_count > 0:
+                billing_items_updated = 0
+                if cancelled_updates:
+                    billnumber = data.get('billnumber') or Hmsbarcode.objects.filter(
+                        barcode=barcode
+                    ).values_list('billnumber', flat=True).first()
+                    if billnumber:
+                        billing_items_updated = _sync_investbilling_updates(
+                            client, billnumber, cancelled_updates
+                        )
+
                 try:
                     trigger_tat_whatsapp_notification(barcode, testdetails)
                 except Exception as wa_err:
@@ -403,7 +538,8 @@ def hms_patch_sample_status(request, barcode):
                 return JsonResponse({
                     'message': f'Successfully updated {updated_count} test(s) for barcode {barcode}',
                     'updated_count': updated_count,
-                    'test_ids_updated': test_ids_updated
+                    'test_ids_updated': test_ids_updated,
+                    'billing_items_updated': billing_items_updated
                 }, status=200)
             else:
                 return JsonResponse({'error': 'No changes were made to the database'}, status=400)
