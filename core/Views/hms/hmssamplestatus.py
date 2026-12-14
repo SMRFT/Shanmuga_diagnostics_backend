@@ -343,11 +343,18 @@ def hms_sample_status(request):
                     return JsonResponse({
                         'error': 'Invalid date format. Expected YYYY-MM-DD'
                     }, status=400)
+            mongo_client = MongoClient(os.getenv('GLOBAL_DB_HOST'))
+            diag_db = mongo_client.Diagnostics
+
             # Check if an entry with the same barcode and date exists
-            existing_entry = Hmssamplestatus.objects.filter(
-                barcode=barcode,
-                date=date
-            ).first()
+            if date:
+                date_start = datetime.strptime(date, '%Y-%m-%d')
+                date_end = date_start.replace(hour=23, minute=59, second=59, microsecond=999999)
+                existing_query = {"barcode": barcode, "date": {"$gte": date_start, "$lte": date_end}}
+            else:
+                existing_query = {"barcode": barcode}
+
+            existing_entry = diag_db.core_hmssamplestatus.find_one(existing_query, {"_id": 1})
             if existing_entry:
                 return JsonResponse({
                     'error': 'Please change status as Sample Collected',
@@ -398,21 +405,28 @@ def hms_sample_status(request):
                 if samplestatus_val == 'Cancelled' and test.get('test_id') is not None:
                     cancelled_updates.append((test.get('test_id'), 'Cancelled'))
 
-            # Save the new entry
-            sample_status = Hmssamplestatus(
-                date=date,
-                barcode=barcode,
-                created_by=employee_id,
-                testdetails=processed_testdetails
+            # Save the new entry directly via PyMongo
+            date_obj = (
+                datetime.strptime(date, '%Y-%m-%d')
+                if date
+                else timezone.now().replace(hour=0, minute=0, second=0, microsecond=0)
             )
-            sample_status.save()
+            diag_db.core_hmssamplestatus.insert_one({
+                'created_by': employee_id,
+                'created_date': timezone.now(),
+                'lastmodified_by': None,
+                'lastmodified_date': None,
+                'barcode': barcode,
+                'date': date_obj,
+                'testdetails': json.dumps(processed_testdetails),
+                'location_id': 'hms',
+            })
 
             billing_items_updated = 0
             if cancelled_updates:
-                mongo_client = MongoClient(os.getenv('GLOBAL_DB_HOST'))
                 billnumber = data.get('billnumber')
                 if not billnumber:
-                    barcode_doc = mongo_client.Diagnostics.core_hmsbarcode.find_one(
+                    barcode_doc = diag_db.core_hmsbarcode.find_one(
                         {"barcode": barcode}, {"billnumber": 1}
                     )
                     billnumber = barcode_doc.get('billnumber') if barcode_doc else None
@@ -441,7 +455,7 @@ def hms_sample_status(request):
             print(f"Error saving sample status: {str(e)}")  # For debugging
             import traceback
             traceback.print_exc()  # Print full stack trace for debugging
-            return JsonResponse({'error': str(e)}, status=400)
+            return JsonResponse({'error': f'{type(e).__name__}: {str(e)}' if str(e) == '' else str(e)}, status=400)
     return JsonResponse({'error': 'Invalid request method'}, status=405)
 
 
@@ -602,79 +616,86 @@ def hms_get_sample_collected(request):
             from_date = request.GET.get('from_date')
             to_date = request.GET.get('to_date')
             
-            # Start with all samples
-            samples_query = Hmssamplestatus.objects.all()
-            
-            # Apply date filtering if parameters are provided
+            # Connect to MongoDB directly (avoids djongo DatabaseError)
+            client = MongoClient(os.getenv('GLOBAL_DB_HOST'))
+            db = client.Diagnostics
+            test_details_collection = db.core_testdetails
+
+            date_cond = {}
             if from_date:
                 try:
                     from_date_obj = datetime.strptime(from_date, '%Y-%m-%d')
-                    start_of_day = make_aware(datetime.combine(from_date_obj, datetime.min.time()))
-                    samples_query = samples_query.filter(date__gte=start_of_day)
+                    date_cond["$gte"] = datetime.combine(from_date_obj, datetime.min.time())
                 except ValueError:
                     return JsonResponse({"error": "Invalid from_date format. Use YYYY-MM-DD"}, status=400)
 
             if to_date:
                 try:
                     to_date_obj = datetime.strptime(to_date, '%Y-%m-%d')
-                    end_of_day = make_aware(datetime.combine(to_date_obj, datetime.max.time()))
-                    samples_query = samples_query.filter(date__lte=end_of_day)
+                    date_cond["$lte"] = datetime.combine(to_date_obj, datetime.max.time())
                 except ValueError:
                     return JsonResponse({"error": "Invalid to_date format. Use YYYY-MM-DD"}, status=400)
-            
-            # Fetch filtered samples
-            samples = samples_query
-            
-            # Connect to MongoDB to get test details from core_testdetails
-            client = MongoClient(os.getenv('GLOBAL_DB_HOST'))
-            db = client.Diagnostics
-            test_details_collection = db.core_testdetails
-            
+
+            query_filter = {"date": date_cond} if date_cond else {}
+            samples = list(db.core_hmssamplestatus.find(query_filter))
+
             patient_data = {}
-            
+
             # Prepare the data grouped by patient
             for sample in samples:
-                # Deserialize testdetails if it's a string
-                if isinstance(sample.testdetails, str):
-                    test_details = json.loads(sample.testdetails)
+                sample_barcode = sample.get("barcode") or ""
+                raw_td = sample.get("testdetails")
+                if isinstance(raw_td, str):
+                    try:
+                        test_details = json.loads(raw_td)
+                    except json.JSONDecodeError:
+                        continue
                 else:
-                    test_details = sample.testdetails
-                
+                    test_details = raw_td
+
+                if not isinstance(test_details, list):
+                    continue
+
                 # Filter test details based on samplestatus only
                 for detail in test_details:
+                    if not isinstance(detail, dict):
+                        continue
                     if detail.get("samplestatus") == "Sample Collected":
                         # Create unique key for patient
-                        patient_key = sample.barcode
-                        
-                        # If patient is not already in the dictionary, fetch from Hmsbarcode
+                        patient_key = sample_barcode
+
+                        # If patient is not already in the dictionary, fetch from core_hmsbarcode
                         if patient_key not in patient_data:
-                            try:
-                                # Find patient by barcode in Hmsbarcode model
-                                hms_barcode = Hmsbarcode.objects.get(barcode=sample.barcode)
-                                
+                            s_date = sample.get("date")
+                            if isinstance(s_date, datetime):
+                                s_date_val = s_date.date()
+                            else:
+                                s_date_val = s_date
+
+                            hms_barcode = db.core_hmsbarcode.find_one({"barcode": sample_barcode})
+                            if hms_barcode:
                                 patient_data[patient_key] = {
-                                    "date": sample.date,
-                                    "patient_id": hms_barcode.patient_id or '',
-                                    "ipnumber": hms_barcode.ipnumber or '',
-                                    "patientname": hms_barcode.patientname or '',
-                                    "barcode": hms_barcode.barcode or '',
-                                    "age": hms_barcode.age or 0,
-                                    "age_type": hms_barcode.age_type or '',
-                                    "gender": hms_barcode.gender or '',
-                                    "billnumber": hms_barcode.billnumber or '',
-                                    "opiptype": hms_barcode.IPOPType or '',
-                                    "ref_doctor": hms_barcode.ref_doctor or '',
-                                    "location_id": hms_barcode.location_id or '',
+                                    "date": s_date_val,
+                                    "patient_id": hms_barcode.get("patient_id") or '',
+                                    "ipnumber": hms_barcode.get("ipnumber") or '',
+                                    "patientname": hms_barcode.get("patientname") or '',
+                                    "barcode": hms_barcode.get("barcode") or '',
+                                    "age": hms_barcode.get("age") or 0,
+                                    "age_type": hms_barcode.get("age_type") or '',
+                                    "gender": hms_barcode.get("gender") or '',
+                                    "billnumber": hms_barcode.get("billnumber") or '',
+                                    "opiptype": hms_barcode.get("IPOPType") or '',
+                                    "ref_doctor": hms_barcode.get("ref_doctor") or '',
+                                    "location_id": hms_barcode.get("location_id") or '',
                                     "testdetails": []
                                 }
-                            except Hmsbarcode.DoesNotExist:
-                                # Fallback if barcode not found in Hmsbarcode
+                            else:
                                 patient_data[patient_key] = {
-                                    "date": sample.date,
+                                    "date": s_date_val,
                                     "patient_id": "",
                                     "ipnumber": "",
                                     "patientname": "",
-                                    "barcode": sample.barcode,
+                                    "barcode": sample_barcode,
                                     "age": 0,
                                     "age_type": "",
                                     "gender": "",
@@ -863,7 +884,10 @@ def hms_check_sample_status(request, barcode):
     if request.method == 'GET':
         try:
             # Check if an entry exists for this barcode
-            existing_entry = Hmssamplestatus.objects.filter(barcode=barcode).first()
+            client = MongoClient(os.getenv('GLOBAL_DB_HOST'))
+            existing_entry = client.Diagnostics.core_hmssamplestatus.find_one(
+                {"barcode": barcode}, {"_id": 1}
+            )
             
             if existing_entry:
                 return JsonResponse({
