@@ -142,8 +142,13 @@ def hms_get_samplepatients_by_date(request):
                     testdetails = json.loads(testdetails)
                 except json.JSONDecodeError:
                     continue
-            
+
+            if not isinstance(testdetails, list):
+                continue
+
             for test in testdetails:
+                if not isinstance(test, dict):
+                    continue
                 # Use test_id instead of testname for more accurate tracking
                 test_key = (barcode, test.get('test_id', ''))
                 if test.get('samplestatus') in ["Pending", "Rejected"]:
@@ -268,8 +273,10 @@ def hms_get_samplepatients_by_date(request):
             'error': f'Invalid date format. Use YYYY-MM-DD or YYYY-MM-DDTHH:MM:SS. Error: {str(e)}'
         }, status=400)
     except Exception as e:
+        import traceback
+        traceback.print_exc()
         return JsonResponse({
-            'error': f'An error occurred: {str(e)}'
+            'error': f'An error occurred ({type(e).__name__}): {str(e)}'
         }, status=500)
 
 @api_view(['POST'])
