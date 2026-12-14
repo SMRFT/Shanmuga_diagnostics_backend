@@ -126,17 +126,35 @@ def hms_get_samplepatients_by_date(request):
         if to_date_parsed.time() == datetime.min.time():
             to_date_parsed = to_date_parsed.replace(hour=23, minute=59, second=59, microsecond=999999)
         
+        # Connect to MongoDB directly (avoids djongo DatabaseError on DateField/JSONField queries)
+        client = MongoClient(os.getenv('GLOBAL_DB_HOST'))
+        db = client.Diagnostics
+        sample_status_collection = db.core_hmssamplestatus
+        hms_barcode_collection = db.core_hmsbarcode
+        test_details_collection = db.core_testdetails
+
+        date_filter = {
+            "date": {
+                "$gte": from_date_parsed,
+                "$lte": to_date_parsed + timedelta(days=1),
+            }
+        }
+
         # Get Hmssamplestatus records for the date range
-        sample_status_records = Hmssamplestatus.objects.filter(
-            date__gte=from_date_parsed, 
-            date__lte=to_date_parsed + timedelta(days=1)
-        ).values_list('barcode', 'testdetails')
-        
+        sample_status_records = list(
+            sample_status_collection.find(
+                date_filter,
+                {"_id": 0, "barcode": 1, "testdetails": 1},
+            )
+        )
+
         # Track test status by barcode and test_id
         completed_samples = set()
         pending_samples = set()
-        
-        for barcode, testdetails in sample_status_records:
+
+        for rec in sample_status_records:
+            barcode = rec.get('barcode')
+            testdetails = rec.get('testdetails')
             if isinstance(testdetails, str):
                 try:
                     testdetails = json.loads(testdetails)
@@ -156,41 +174,38 @@ def hms_get_samplepatients_by_date(request):
                 else:
                     # Any other status (Sample Collected, Received, etc.) is considered completed
                     completed_samples.add(test_key)
-        
-        # Get patients from Hmsbarcode with all patient details
-        patients = Hmsbarcode.objects.filter(
-            date__gte=from_date_parsed, 
-            date__lte=to_date_parsed + timedelta(days=1)
-        ).order_by('-date', 'barcode')
-        
-        # Connect to MongoDB to get test details from core_testdetails
-        client = MongoClient(os.getenv('GLOBAL_DB_HOST'))
-        db = client.Diagnostics
-        test_details_collection = db.core_testdetails
-        
+
+        # Get patients from core_hmsbarcode with all patient details
+        patients = list(
+            hms_barcode_collection.find(date_filter).sort([("date", -1), ("barcode", 1)])
+        )
+
         filtered_patients = []
         for patient in patients:
-            patient_tests = patient.testdetails
+            patient_barcode = patient.get('barcode') or ''
+            patient_tests = patient.get('testdetails')
             if isinstance(patient_tests, str):
                 try:
                     patient_tests = json.loads(patient_tests)
                 except json.JSONDecodeError:
                     continue
-            
+
             if not isinstance(patient_tests, list):
                 continue
-            
+
             # Filter tests to include only pending or not-in-status tests
             enriched_testdetails = []
-            
+
             for test in patient_tests:
+                if not isinstance(test, dict):
+                    continue
                 test_id = test.get('test_id')
-                test_key = (patient.barcode, test_id)
-                
+                test_key = (patient_barcode, test_id)
+
                 # Include test only if it's pending or not in any status
                 if (test_key not in completed_samples and test_key not in pending_samples) or \
                    (test_key in pending_samples):
-                    
+
                     if test_id:
                         # Query core_testdetails by test_id (handling int/str types)
                         t_query = {"test_id": test_id}
@@ -212,12 +227,12 @@ def hms_get_samplepatients_by_date(request):
                                 "TAT_Time": 1,
                             }
                         )
-                        
+
                         if test_detail:
                             tat_val = test_detail.get('TAT_Time') or ''
                             enriched_test = {
                                 **test,
-                                'barcode': patient.barcode,
+                                'barcode': patient_barcode,
                                 'test_name': test_detail.get('test_name', 'N/A'),
                                 'department': test_detail.get('department', 'N/A'),
                                 'collection_container': test_detail.get('collection_container', 'N/A'),
@@ -228,7 +243,7 @@ def hms_get_samplepatients_by_date(request):
                             tat_val = test.get('TAT_Time') or test.get('tat_time') or ''
                             enriched_test = {
                                 **test,
-                                'barcode': patient.barcode,
+                                'barcode': patient_barcode,
                                 'test_name': test.get('test_name') or test.get('testname') or 'N/A',
                                 'department': test.get('department', 'N/A'),
                                 'collection_container': test.get('collection_container', 'N/A'),
@@ -236,27 +251,35 @@ def hms_get_samplepatients_by_date(request):
                                 'tat_time': tat_val
                             }
                             enriched_testdetails.append(enriched_test)
-            
+
             # Only include patient if they have at least one pending/not-in-status test
             if enriched_testdetails:
+                p_date = patient.get('date')
+                if isinstance(p_date, datetime):
+                    date_str = p_date.date().isoformat()
+                elif hasattr(p_date, 'isoformat'):
+                    date_str = p_date.isoformat()
+                else:
+                    date_str = str(p_date or '')
+
                 # Create patient dictionary with all Hmsbarcode model fields
                 patient_dict = {
-                    'patient_id': patient.patient_id or '',
-                    'ipnumber': patient.ipnumber or '',
-                    'patientname': patient.patientname or '',
-                    'age': patient.age or 0,
-                    'age_type': patient.age_type or '',
-                    'billnumber': patient.billnumber or '',
-                    'gender': patient.gender or '',
-                    'phone': getattr(patient, 'phone', '') or '',
-                    'barcode': patient.barcode or '',
-                    'opiptype': patient.IPOPType or '',
-                    'ref_doctor': patient.ref_doctor or '',
-                    'date': patient.date.isoformat() if patient.date else '',
-                    'location_id': patient.location_id or 'hms',
+                    'patient_id': patient.get('patient_id') or '',
+                    'ipnumber': patient.get('ipnumber') or '',
+                    'patientname': patient.get('patientname') or '',
+                    'age': patient.get('age') or 0,
+                    'age_type': patient.get('age_type') or '',
+                    'billnumber': patient.get('billnumber') or '',
+                    'gender': patient.get('gender') or '',
+                    'phone': patient.get('phone') or '',
+                    'barcode': patient_barcode,
+                    'opiptype': patient.get('IPOPType') or '',
+                    'ref_doctor': patient.get('ref_doctor') or '',
+                    'date': date_str,
+                    'location_id': patient.get('location_id') or 'hms',
                     'testdetails': enriched_testdetails
                 }
-                
+
                 filtered_patients.append(patient_dict)
         
         return JsonResponse({
@@ -386,11 +409,14 @@ def hms_sample_status(request):
 
             billing_items_updated = 0
             if cancelled_updates:
-                billnumber = data.get('billnumber') or Hmsbarcode.objects.filter(
-                    barcode=barcode
-                ).values_list('billnumber', flat=True).first()
+                mongo_client = MongoClient(os.getenv('GLOBAL_DB_HOST'))
+                billnumber = data.get('billnumber')
+                if not billnumber:
+                    barcode_doc = mongo_client.Diagnostics.core_hmsbarcode.find_one(
+                        {"barcode": barcode}, {"billnumber": 1}
+                    )
+                    billnumber = barcode_doc.get('billnumber') if barcode_doc else None
                 if billnumber:
-                    mongo_client = MongoClient(os.getenv('GLOBAL_DB_HOST'))
                     billing_items_updated = _sync_investbilling_updates(
                         mongo_client, billnumber, cancelled_updates
                     )
@@ -529,9 +555,12 @@ def hms_patch_sample_status(request, barcode):
             if result.modified_count > 0:
                 billing_items_updated = 0
                 if cancelled_updates:
-                    billnumber = data.get('billnumber') or Hmsbarcode.objects.filter(
-                        barcode=barcode
-                    ).values_list('billnumber', flat=True).first()
+                    billnumber = data.get('billnumber')
+                    if not billnumber:
+                        barcode_doc = db.core_hmsbarcode.find_one(
+                            {"barcode": barcode}, {"billnumber": 1}
+                        )
+                        billnumber = barcode_doc.get('billnumber') if barcode_doc else None
                     if billnumber:
                         billing_items_updated = _sync_investbilling_updates(
                             client, billnumber, cancelled_updates
