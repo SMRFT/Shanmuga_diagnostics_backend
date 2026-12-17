@@ -1434,6 +1434,10 @@ def pathology_patient_test_sorting(request):
         tests = list(pathology_col.find(query).sort('created_date', -1))
         if not tests and 'date' in query:
             tests = list(pathology_col.find({'barcode': barcode}).sort('created_date', -1))
+        if not tests:
+            tests = list(db.core_testvalue.find(query).sort('created_date', -1))
+            if not tests and 'date' in query:
+                tests = list(db.core_testvalue.find({'barcode': barcode}).sort('created_date', -1))
 
         test_list = []
         for test in tests:
@@ -1531,28 +1535,61 @@ def pathology_get_patient_test_details(request):
         return JsonResponse({'error': 'Barcode is required'}, status=400)
 
     try:
-        barcode_details = next(iter(BarcodeTestDetails.objects.filter(barcode=barcode)), None)
-        if not barcode_details:
-            return JsonResponse({'error': 'No barcode details found for the given barcode'}, status=404)
-
-        patient_id = barcode_details.patient_id
-        bill_no = barcode_details.bill_no
-
         client = get_pathology_mongo_client()
         db = client.Diagnostics
         pathology_col = db.core_pathologytestvalue
 
+        barcode_details = next(iter(BarcodeTestDetails.objects.filter(barcode=barcode)), None)
+        hms_barcode = None
+        if not barcode_details:
+            hms_barcode = db.core_hmsbarcode.find_one({'barcode': barcode}) or db.core_shhmsbarcode.find_one({'barcode': barcode})
+            if not hms_barcode:
+                return JsonResponse({'error': 'No barcode details found for the given barcode'}, status=404)
+
         test_values = list(pathology_col.find({'barcode': barcode}).sort('created_date', -1))
+        if not test_values:
+            test_values = list(db.core_testvalue.find({'barcode': barcode}).sort('created_date', -1))
         if not test_values:
             return JsonResponse({'error': 'No test records found for the given barcode'}, status=404)
 
-        patient = next(iter(Patient.objects.filter(patient_id=patient_id)), None) if patient_id else None
-        billing = next(iter(Billing.objects.filter(bill_no=bill_no)), None) if bill_no else None
-        sample_status = SampleStatus.objects.filter(patient_id=patient_id)
         sample_status_list = []
-        if sample_status.exists():
-            for s in sample_status:
-                s_details = s.testdetails
+        barcodes = []
+
+        if barcode_details:
+            patient_id = barcode_details.patient_id
+            bill_no = barcode_details.bill_no
+            patient = next(iter(Patient.objects.filter(patient_id=patient_id)), None) if patient_id else None
+            billing = next(iter(Billing.objects.filter(bill_no=bill_no)), None) if bill_no else None
+            sample_status = SampleStatus.objects.filter(patient_id=patient_id)
+            if sample_status.exists():
+                for s in sample_status:
+                    s_details = s.testdetails
+                    if isinstance(s_details, str):
+                        try:
+                            s_details = json.loads(s_details.strip('"'))
+                        except Exception:
+                            s_details = []
+                    if isinstance(s_details, list):
+                        sample_status_list.extend(s_details)
+            try:
+                tests = json.loads(barcode_details.testdetails) if isinstance(barcode_details.testdetails, str) else barcode_details.testdetails
+                barcodes = [test.get("barcode") for test in tests if test.get("barcode")]
+            except Exception:
+                barcodes = []
+            patient_name = patient.patientname if patient else "N/A"
+            patient_age = patient.age if patient else "N/A"
+            patient_age_type = patient.age_type if patient else "Years"
+            patient_gender = (patient.gender or '') if patient else ''
+            patient_refby = billing.refby if billing else "N/A"
+            patient_b2b = billing.B2B if billing else False
+            patient_branch = billing.branch if billing else "N/A"
+        else:
+            patient_id = hms_barcode.get('patient_id', '')
+            bill_no = hms_barcode.get('billnumber') or hms_barcode.get('bill_no') or ''
+            patient = None
+            billing = None
+            for s in db.core_hmssamplestatus.find({'barcode': barcode}):
+                s_details = s.get('testdetails', [])
                 if isinstance(s_details, str):
                     try:
                         s_details = json.loads(s_details.strip('"'))
@@ -1560,15 +1597,20 @@ def pathology_get_patient_test_details(request):
                         s_details = []
                 if isinstance(s_details, list):
                     sample_status_list.extend(s_details)
+            try:
+                raw_hms_td = hms_barcode.get('testdetails', [])
+                tests = json.loads(raw_hms_td) if isinstance(raw_hms_td, str) else raw_hms_td
+                barcodes = [test.get("barcode") for test in tests if test.get("barcode")]
+            except Exception:
+                barcodes = []
+            patient_name = hms_barcode.get('patientname') or "N/A"
+            patient_age = hms_barcode.get('age') if hms_barcode.get('age') is not None else "N/A"
+            patient_age_type = hms_barcode.get('age_type') or "Years"
+            patient_gender = hms_barcode.get('gender') or ''
+            patient_refby = hms_barcode.get('ref_doctor') or "N/A"
+            patient_b2b = False
+            patient_branch = hms_barcode.get('location_id') or "hms"
 
-        barcodes = []
-        try:
-            tests = json.loads(barcode_details.testdetails) if isinstance(barcode_details.testdetails, str) else barcode_details.testdetails
-            barcodes = [test.get("barcode") for test in tests if test.get("barcode")]
-        except Exception:
-            barcodes = []
-
-        patient_gender = (patient.gender or '') if patient else ''
         core_testdetails_collection = db.core_testdetails
 
         global_db = client.Global
@@ -1706,10 +1748,10 @@ def pathology_get_patient_test_details(request):
 
                 patient_details = {
                     "patient_id": patient_id,
-                    "patientname": patient.patientname if patient else "N/A",
-                    "age": patient.age if patient else "N/A",
-                    "age_type": patient.age_type if patient else "Years",
-                    "gender": patient.gender if patient else "N/A",
+                    "patientname": patient_name,
+                    "age": patient_age,
+                    "age_type": patient_age_type,
+                    "gender": patient_gender or "N/A",
                     "date": test_value_record.get('date'),
                     "barcode": test_value_record.get('barcode'),
                     "lab_id": test_value_record.get('lab_id') or (test_details[0].get('lab_id') if test_details else '') or '',
@@ -1718,9 +1760,9 @@ def pathology_get_patient_test_details(request):
                     "barcodes": barcodes,
                     "testdetails": approved_tests,
                     "sample_status": sample_status_list,
-                    "refby": billing.refby if billing else "N/A",
-                    "B2B": billing.B2B if billing else False,
-                    "branch": billing.branch if billing else "N/A",
+                    "refby": patient_refby,
+                    "B2B": patient_b2b,
+                    "branch": patient_branch,
                 }
                 all_results.append(patient_details)
 
@@ -1770,6 +1812,10 @@ def pathology_update_dispatch_status(request, barcode):
         if not doc and "created_date" in query:
             query.pop("created_date", None)
             doc = collection.find_one(query, sort=[("created_date", -1)])
+
+        if not doc:
+            collection = db.core_testvalue
+            doc = collection.find_one({"barcode": barcode}, sort=[("created_date", -1)])
 
         if not doc:
             return JsonResponse({"error": "Record not found"}, status=404)
